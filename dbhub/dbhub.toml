@@ -1,15 +1,490 @@
 # DBHub reads through Cube's SQL API, never the operational database. The DSN comes from the environment.
+# Only the fixed report tools below are exposed: the agent chooses a report and supplies values, it does not write SQL.
+# Everything else goes through the Cube MCP server.
+#
+# Conventions of every report:
+# - Dates are inclusive local business dates (Asia/Ho_Chi_Minh) as YYYY-MM-DD. The statements compare with a half-open range.
+# - branch_id 0 means all branches. Names come from list_branches; most marts carry the id only.
+# - The row cap is a literal LIMIT matching max_rows: Cube's SQL planner does not accept a parameterized LIMIT.
+# - Amounts are VND: the marts have no currency column.
+
 [[sources]]
 id = "cube_sql"
 description = "Cube SQL API over the bakery semantic model (schemas bakery and marts); not the source PostgreSQL database."
 dsn = "${DBHUB_CUBE_DSN}"
 
 [[tools]]
-name = "search_objects"
+name = "list_branches"
+description = "List the branches with their id, code and name. Use it to turn a branch name or code into the branch_id the other reports take, or to name the branch_id in their results."
 source = "cube_sql"
+readonly = true
+max_rows = 100
+statement = """
+SELECT branch_id, branch_code, branch_name, is_active
+FROM dim_branches
+WHERE is_deleted = false
+ORDER BY branch_id
+LIMIT 100
+"""
 
 [[tools]]
-name = "execute_sql"
+name = "get_reporting_coverage"
+description = "Check how far the reporting data goes before reading an empty period or making a current report. Returns the first and last date and the row count of each dataset: sales, product sales, operations, cash, the inventory and procurement snapshots, and weather. A last date is not an ETL completion time. A missing day is not a zero-sales day. No arguments."
+source = "cube_sql"
+readonly = true
+max_rows = 10
+statement = """
+SELECT 'sales' AS dataset, MIN(business_date) AS first_date, MAX(business_date) AS last_date, COUNT(*) AS row_count
+FROM rpt_daily_sales
+UNION ALL
+SELECT 'product_sales', MIN(business_date), MAX(business_date), COUNT(*) FROM rpt_product_sales
+UNION ALL
+SELECT 'operations', MIN(business_date), MAX(business_date), COUNT(*) FROM rpt_daily_operations
+UNION ALL
+SELECT 'cash', MIN(business_date), MAX(business_date), COUNT(*) FROM rpt_cash_reconciliation
+UNION ALL
+SELECT 'inventory_snapshot', MIN(as_of_date), MAX(as_of_date), COUNT(*) FROM rpt_inventory_position
+UNION ALL
+SELECT 'procurement_snapshot', MIN(as_of_date), MAX(as_of_date), COUNT(*) FROM rpt_procurement_status
+UNION ALL
+SELECT 'weather', MIN(business_date), MAX(business_date), COUNT(*) FROM rpt_daily_weather
+"""
+
+[[tools]]
+name = "get_sales_summary"
+description = "Management sales KPIs for a period, optionally one branch: orders, lines, gross, discounts, net, tax, receipt revenue, refunds, revenue after refunds and the weighted average order value. Sold receipts only (completed, partially refunded or refunded). Receipt revenue includes tax; revenue after refunds is NOT profit. Refunds belong to the ORIGINAL sale date, not the date the refund was made. A period with no sales returns no row, which is not confirmed zero activity."
+source = "cube_sql"
+readonly = true
+max_rows = 1
+statement = """
+SELECT MIN(business_date) AS first_business_date, MAX(business_date) AS last_business_date,
+       SUM(order_count) AS order_count, SUM(line_count) AS line_count,
+       SUM(gross_amount) AS gross_amount, SUM(discount_amount) AS discount_amount,
+       SUM(net_amount) AS net_amount, SUM(tax_amount) AS tax_amount,
+       SUM(revenue_amount) AS receipt_revenue,
+       SUM(refund_amount_by_sale_date) AS refund_amount,
+       SUM(net_revenue_amount_by_sale_date) AS net_revenue_after_refund,
+       SUM(revenue_amount) / NULLIF(SUM(order_count), 0) AS average_order_value,
+       100.0 * SUM(refund_amount_by_sale_date) / NULLIF(SUM(revenue_amount), 0) AS refund_to_revenue_pct
+FROM rpt_daily_sales
+WHERE business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3)
+HAVING COUNT(*) > 0
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD in Asia/Ho_Chi_Minh; must be <= end_date."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD in Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_sales_comparison"
+description = "Compare the sales KPIs of two explicit periods, for example week over week or month over month. Returns a current and a previous row with orders, receipt revenue, refunds, revenue after refunds and the weighted average order value. Use equal-length, completed periods for a fair comparison. Refunds belong to the original sale date. A period with no sales has no row: do not treat it as zero or compute growth from a missing or zero baseline. Compute the change from the returned totals."
+source = "cube_sql"
+readonly = true
+max_rows = 2
+statement = """
+SELECT 'current' AS period, MIN(business_date) AS first_business_date, MAX(business_date) AS last_business_date,
+       SUM(order_count) AS order_count, SUM(revenue_amount) AS receipt_revenue,
+       SUM(refund_amount_by_sale_date) AS refund_amount,
+       SUM(net_revenue_amount_by_sale_date) AS net_revenue_after_refund,
+       SUM(revenue_amount) / NULLIF(SUM(order_count), 0) AS average_order_value
+FROM rpt_daily_sales
+WHERE business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($5 = 0 OR branch_id = $5)
+HAVING COUNT(*) > 0
+UNION ALL
+SELECT 'previous', MIN(business_date), MAX(business_date),
+       SUM(order_count), SUM(revenue_amount), SUM(refund_amount_by_sale_date),
+       SUM(net_revenue_amount_by_sale_date), SUM(revenue_amount) / NULLIF(SUM(order_count), 0)
+FROM rpt_daily_sales
+WHERE business_date >= CAST($3 AS DATE) AND business_date < CAST($4 AS DATE) + INTERVAL '1 day'
+  AND ($5 = 0 OR branch_id = $5)
+HAVING COUNT(*) > 0
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Current period inclusive start, YYYY-MM-DD."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Current period inclusive end, YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "previous_start_date"
+type = "string"
+description = "Comparison period inclusive start, YYYY-MM-DD."
+[[tools.parameters]]
+name = "previous_end_date"
+type = "string"
+description = "Comparison period inclusive end, YYYY-MM-DD; >= previous_start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_sales_trend"
+description = "Daily sales trend for a period and optional branch: orders, receipt revenue, discounts, refunds, revenue after refunds and the weighted average order value per observed day. Sold receipts only. Dates without sales are missing from the result: do not fill them with zero without checking coverage. Refunds belong to the original sale date. At most 1000 days, so split longer periods."
 source = "cube_sql"
 readonly = true
 max_rows = 1000
+statement = """
+SELECT business_date, SUM(order_count) AS order_count, SUM(revenue_amount) AS receipt_revenue,
+       SUM(discount_amount) AS discount_amount, SUM(refund_amount_by_sale_date) AS refund_amount,
+       SUM(net_revenue_amount_by_sale_date) AS net_revenue_after_refund,
+       SUM(revenue_amount) / NULLIF(SUM(order_count), 0) AS average_order_value
+FROM rpt_daily_sales
+WHERE business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3)
+GROUP BY business_date
+ORDER BY business_date
+LIMIT 1000
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_branch_performance"
+description = "Rank the branches by revenue after refunds for a period: orders, receipt revenue, discounts, refunds, revenue after refunds and the weighted average order value. Sold receipts only. Revenue is NOT profit. The name is the one recorded with the sales, so a renamed branch can appear twice with the same branch_id. Up to 200 rows, highest revenue after refunds first."
+source = "cube_sql"
+readonly = true
+max_rows = 200
+statement = """
+SELECT branch_id, branch_name, SUM(order_count) AS order_count, SUM(revenue_amount) AS receipt_revenue,
+       SUM(discount_amount) AS discount_amount, SUM(refund_amount_by_sale_date) AS refund_amount,
+       SUM(net_revenue_amount_by_sale_date) AS net_revenue_after_refund,
+       SUM(revenue_amount) / NULLIF(SUM(order_count), 0) AS average_order_value
+FROM rpt_daily_sales
+WHERE business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+GROUP BY branch_id, branch_name
+ORDER BY net_revenue_after_refund DESC, branch_id
+LIMIT 200
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+
+[[tools]]
+name = "get_channel_performance"
+description = "Sales channel mix (for example dine-in, takeaway, delivery) for a period and optional branch: orders, receipt revenue, refunds, revenue after refunds and the weighted average order value per channel. Sold receipts only. Compute channel shares from the returned totals. Says nothing about channel profitability or commissions."
+source = "cube_sql"
+readonly = true
+max_rows = 100
+statement = """
+SELECT channel, COUNT(*) AS order_count, SUM(total_amount) AS receipt_revenue,
+       SUM(refund_amount) AS refund_amount, SUM(net_after_refund_amount) AS net_revenue_after_refund,
+       SUM(total_amount) / NULLIF(COUNT(*), 0) AS average_order_value
+FROM fct_sales
+WHERE is_sold = true
+  AND business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3)
+GROUP BY channel
+ORDER BY net_revenue_after_refund DESC, channel
+LIMIT 100
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_product_performance"
+description = "Product ranking by line sales after refunds for a period and optional branch: SKU, name, type, category, unit, sold, returned and net quantities, line discounts and refunds. Line sales exclude receipt-level adjustments and tax, so they are NOT receipt revenue or profit. Keep different units apart. Products without sales do not appear, so this cannot show that a product sold nothing. Up to 100 ranked rows: a top-N list is not a category or company total."
+source = "cube_sql"
+readonly = true
+max_rows = 100
+statement = """
+SELECT product_id, sku, product_name, product_type, category_name, uom_code,
+       SUM(sold_quantity) AS sold_quantity, SUM(returned_quantity) AS returned_quantity,
+       SUM(net_quantity) AS net_quantity, SUM(gross_amount) AS gross_line_sales,
+       SUM(discount_amount) AS line_discount_amount, SUM(refund_amount) AS refund_amount,
+       SUM(net_after_refund_amount) AS net_line_sales_after_refund
+FROM rpt_product_sales
+WHERE business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3)
+GROUP BY product_id, sku, product_name, product_type, category_name, uom_code
+ORDER BY net_line_sales_after_refund DESC, product_id, uom_code
+LIMIT 100
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_customer_purchase_segments"
+description = "Customer repeat-purchase and anonymous-order mix WITHIN a period, optionally one branch. Segments: identified_one_order, identified_repeat_in_period, anonymous. Returns the customer count, orders, receipt revenue and revenue after refunds per segment. Repeat means two or more sold receipts inside this window: it is NOT lifetime retention and not new-versus-returning. Anonymous orders have no customer, so the number of people behind them is unknown. No personal data."
+source = "cube_sql"
+readonly = true
+max_rows = 10
+statement = """
+WITH customers AS (
+  SELECT customer_id, COUNT(*) AS orders, SUM(total_amount) AS receipt_revenue,
+         SUM(net_after_refund_amount) AS net_revenue_after_refund
+  FROM fct_sales
+  WHERE is_sold = true
+    AND business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+    AND ($3 = 0 OR branch_id = $3)
+  GROUP BY customer_id
+)
+SELECT CASE WHEN customer_id IS NULL THEN 'anonymous'
+            WHEN orders > 1 THEN 'identified_repeat_in_period' ELSE 'identified_one_order' END AS segment,
+       COUNT(customer_id) AS identified_customer_count, SUM(orders) AS order_count,
+       SUM(receipt_revenue) AS receipt_revenue, SUM(net_revenue_after_refund) AS net_revenue_after_refund
+FROM customers
+GROUP BY CASE WHEN customer_id IS NULL THEN 'anonymous'
+              WHEN orders > 1 THEN 'identified_repeat_in_period' ELSE 'identified_one_order' END
+ORDER BY segment
+LIMIT 10
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_sales_with_weather"
+description = "Daily sales next to the weather of the branch's location: orders, receipt revenue, revenue after refunds and the weighted average order value with the temperature range and average, total rain, rainy hours and the dominant weather category of that day. For questions on how weather relates to sales. The data shows both side by side and does not prove that weather caused a change. Dates without sales or without weather are missing. At most 1000 branch-days, so split longer periods."
+source = "cube_sql"
+readonly = true
+max_rows = 1000
+statement = """
+SELECT business_date, branch_id, branch_name, order_count, revenue_amount AS receipt_revenue,
+       net_revenue_amount_by_sale_date AS net_revenue_after_refund, average_order_value,
+       location_code, min_temperature_c, max_temperature_c, avg_temperature_c,
+       total_precipitation_mm, rainy_hour_count, dominant_weather_category
+FROM rpt_daily_sales_weather
+WHERE business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3)
+ORDER BY business_date, branch_id
+LIMIT 1000
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_inventory_position"
+description = "Current inventory snapshot by branch, stock item and unit: book, available and expired quantity, the number of lots with a negative balance, the number of lots whose cost is unknown and the book value of the rest. It does NOT rebuild past inventory or guarantee live stock. Keep stock items and units apart. For lot-level expiry use get_inventory_expiry. Does not compute reorder points or days of cover. Up to 200 rows, by branch and item: report a truncation when the cap is reached."
+source = "cube_sql"
+readonly = true
+max_rows = 200
+statement = """
+SELECT branch_id, branch_code, stock_item_id, stock_item_code, stock_item_name, item_type, uom_code,
+       MAX(as_of_date) AS snapshot_date, SUM(book_quantity) AS book_quantity,
+       SUM(available_quantity) AS available_quantity, SUM(expired_quantity) AS expired_quantity,
+       SUM(CASE WHEN is_negative_balance THEN 1 ELSE 0 END) AS negative_lot_count,
+       SUM(CASE WHEN has_unknown_cost THEN 1 ELSE 0 END) AS unknown_cost_lot_count,
+       SUM(book_value) AS book_value
+FROM rpt_inventory_position
+WHERE ($1 = 0 OR branch_id = $1) AND ($2 = '' OR stock_item_code = $2)
+GROUP BY branch_id, branch_code, stock_item_id, stock_item_code, stock_item_name, item_type, uom_code
+ORDER BY branch_id, stock_item_code, uom_code
+LIMIT 200
+"""
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+[[tools.parameters]]
+name = "stock_item_code"
+type = "string"
+description = "Exact stock-item code, or an empty string for all items."
+default = ""
+
+[[tools]]
+name = "get_inventory_expiry"
+description = "Expiry alerts for lots with a positive balance in the current inventory snapshot: lots already expired before reference_date and lots expiring from reference_date through days_ahead days later, inclusive. The expiry day itself is not expired. The reference date classifies the snapshot that exists, it does NOT rebuild the stock of that day. Returns branch, item, lot, unit, quantity and expiry, earliest first, at most 200 lots. No valuation, as costs may be unknown."
+source = "cube_sql"
+readonly = true
+max_rows = 200
+statement = """
+SELECT as_of_date AS snapshot_date, branch_id, branch_code, stock_item_code, stock_item_name,
+       inventory_lot_id, lot_code, uom_code, book_quantity, expiry_date,
+       CASE WHEN expiry_date < CAST($1 AS DATE) THEN 'expired' ELSE 'expiring_soon' END AS expiry_status
+FROM rpt_inventory_position
+WHERE book_quantity > 0 AND expiry_date IS NOT NULL
+  AND expiry_date < CAST($1 AS DATE) + (LEAST(GREATEST($2, 0), 365) + 1) * INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3)
+ORDER BY expiry_date, branch_id, stock_item_code, inventory_lot_id
+LIMIT 200
+"""
+[[tools.parameters]]
+name = "reference_date"
+type = "string"
+description = "Local date YYYY-MM-DD used to classify expiry, usually today in Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "days_ahead"
+type = "integer"
+description = "Expiry horizon in days, 0 to 365; other values are clamped. Lots already expired are always included."
+default = 7
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_production_waste_summary"
+description = "Production and waste by branch and unit for a period: completed and cancelled batches, planned and produced output of the completed batches, output attainment %, recorded waste (records, quantity, known value, records of unknown cost). Keep units apart. Waste covers any stock item and is not necessarily waste of these batches, so do NOT divide wasted quantity by produced output to claim a waste rate. Shows no margin or reason for waste. Up to 200 branch/unit rows."
+source = "cube_sql"
+readonly = true
+max_rows = 200
+statement = """
+SELECT branch_id, uom_code, SUM(completed_batch_count) AS completed_batch_count,
+       SUM(cancelled_batch_count) AS cancelled_batch_count,
+       SUM(attainment_planned_quantity) AS planned_quantity,
+       SUM(attainment_output_quantity) AS produced_quantity,
+       100.0 * SUM(attainment_output_quantity) / NULLIF(SUM(attainment_planned_quantity), 0) AS output_attainment_pct,
+       SUM(waste_record_count) AS waste_record_count, SUM(waste_quantity) AS waste_quantity,
+       SUM(known_waste_value) AS known_waste_value,
+       SUM(unknown_cost_waste_record_count) AS unknown_cost_waste_record_count
+FROM rpt_daily_operations
+WHERE business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3)
+GROUP BY branch_id, uom_code
+ORDER BY branch_id, uom_code
+LIMIT 200
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+
+[[tools]]
+name = "get_procurement_backlog"
+description = "Purchase-order LINES that are still open in the current procurement snapshot, with the supplier, branch, item, ordered and received quantity in the ordered unit, open quantity, expected date and days overdue. Optionally only the overdue lines. A line whose receipts came in another unit has units_comparable false: its open quantity is provisional, not a proven shortage. Does not rebuild past order status or show payables or supplier quality. Up to 200 lines: do not report the line count as a count of orders."
+source = "cube_sql"
+readonly = true
+max_rows = 200
+statement = """
+SELECT purchase_order_item_id, purchase_order_id, po_number, po_status, supplier_code, supplier_name,
+       branch_id, stock_item_name, uom_code, ordered_quantity, received_quantity_in_ordered_uom,
+       open_quantity, units_comparable, receipt_status, other_uom_receipt_line_count,
+       expected_date, is_overdue, days_overdue, expected_line_value, received_value, as_of_date
+FROM rpt_procurement_status
+WHERE is_open = true AND ($1 = 0 OR branch_id = $1)
+  AND (CAST($2 AS BOOLEAN) = false OR is_overdue = true)
+ORDER BY expected_date ASC NULLS LAST, purchase_order_id, purchase_order_item_id
+LIMIT 200
+"""
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+[[tools.parameters]]
+name = "overdue_only"
+type = "boolean"
+description = "True for overdue lines only, false for every open line."
+default = true
+
+[[tools]]
+name = "get_cash_variances"
+description = "Cash-drawer differences of CLOSED shifts that were counted, in a period and optionally one branch: expected and counted closing cash and the signed variance (positive is a surplus, negative a shortage). Only shifts whose absolute variance is above the tolerance, largest first. Open or uncounted shifts are left out, and card or transfer payments are not cash. Cash movement is not revenue. At most 200 shifts: an exception list, not a reconciliation total."
+source = "cube_sql"
+readonly = true
+max_rows = 200
+statement = """
+SELECT shift_id, shift_code, branch_id, branch_name, business_date, employee_name,
+       opening_float_amount, total_cash_in_amount, total_cash_out_amount,
+       expected_closing_cash_amount, counted_closing_cash_amount, cash_variance_amount,
+       ABS(cash_variance_amount) AS absolute_cash_variance, variance_status, counted_cash_is_independent
+FROM rpt_cash_reconciliation
+WHERE status = 'CLOSED' AND has_counted_cash = true
+  AND business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
+  AND ($3 = 0 OR branch_id = $3) AND ABS(cash_variance_amount) > GREATEST($4, 0)
+ORDER BY absolute_cash_variance DESC, shift_id
+LIMIT 200
+"""
+[[tools.parameters]]
+name = "start_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD, Asia/Ho_Chi_Minh."
+[[tools.parameters]]
+name = "end_date"
+type = "string"
+description = "Inclusive business date YYYY-MM-DD; >= start_date."
+[[tools.parameters]]
+name = "branch_id"
+type = "integer"
+description = "Branch id from list_branches; 0 means all branches."
+default = 0
+[[tools.parameters]]
+name = "tolerance"
+type = "float"
+description = "Non-negative variance tolerance in VND; only an absolute variance strictly above it is returned."
+default = 0.0
