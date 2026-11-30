@@ -23,7 +23,11 @@ async def check(url):
 
     async def call(name, **args):
         result = await tools[name].ainvoke(args)
-        payload = json.loads(next(item["text"] for item in result if item.get("type") == "text"))
+        text = next(item["text"] for item in result if item.get("type") == "text")
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            raise AssertionError(f"{name}: DBHub answered with text, not JSON: {text[:300]}") from None
         if payload.get("success") is not True:
             raise AssertionError(f"{name}: {payload}")
         statements = payload["data"]["statements"]
@@ -66,7 +70,8 @@ async def check(url):
     await call("get_procurement_backlog", overdue_only=False)
 
     # A branch filter keeps its own totals and an unknown branch answers nothing.
-    branch_id = by_branch[0]["branch_id"]
+    # PostgreSQL bigint columns come back as strings; the parameter is an integer.
+    branch_id = int(by_branch[0]["branch_id"])
     scoped = (await call("get_sales_summary", **dates, branch_id=branch_id))[0]
     near(scoped["receipt_revenue"], by_branch[0]["receipt_revenue"], "scoped receipt_revenue")
     assert await call("get_sales_summary", **dates, branch_id=-1) == []
