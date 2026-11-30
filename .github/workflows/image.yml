@@ -27,10 +27,14 @@ jobs:
       - name: build image
         run: docker build -t cube-mcp:ci .
 
-      - name: check the DBHub config and build its image
+      - name: test the DBHub reports
         run: |
-          python3 -c "import tomllib; tomllib.load(open('dbhub/dbhub.toml', 'rb'))"
-          docker build -t dbhub:ci dbhub
+          python3 -m venv "$RUNNER_TEMP/dbhub-venv"
+          "$RUNNER_TEMP/dbhub-venv/bin/pip" install --quiet duckdb==1.5.6
+          "$RUNNER_TEMP/dbhub-venv/bin/python" -m unittest discover -s dbhub/tests
+
+      - name: build the DBHub image
+        run: docker build -t dbhub:ci dbhub
 
   # Only main pushes an image; a PR's build is already covered by the build job above.
   image:
