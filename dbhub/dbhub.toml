@@ -1,22 +1,23 @@
-# DBHub reads through Cube's SQL API, never the operational database. The DSN comes from the environment.
-# Only the fixed report tools below are exposed: the agent chooses a report and supplies values, it does not write SQL.
-# Everything else goes through the Cube MCP server.
+# DBHub reads the warehouse (schema marts, built by dbt) in PostgreSQL itself, with a read-only login. The DSN comes
+# from the environment. Only the fixed report tools below are exposed: the agent chooses a report and supplies values,
+# it does not write SQL. Everything else goes through the Cube MCP server.
 #
 # Conventions of every report:
 # - Dates are inclusive local business dates (Asia/Ho_Chi_Minh) as YYYY-MM-DD. The statements compare with a half-open range.
 # - branch_id 0 means all branches. Names come from list_branches; most marts carry the id only.
-# - The row cap is a literal LIMIT matching max_rows: Cube's SQL planner does not accept a parameterized LIMIT.
+# - The login's search_path is the schema marts, so tables are not qualified.
 # - Amounts are VND: the marts have no currency column.
+# - DBHub sends the parameters as text, so a parameter whose type PostgreSQL cannot infer from its use is cast.
 
 [[sources]]
-id = "cube_sql"
-description = "Cube SQL API over the bakery semantic model (schemas bakery and marts); not the source PostgreSQL database."
-dsn = "${DBHUB_CUBE_DSN}"
+id = "warehouse"
+description = "The bakery warehouse in PostgreSQL (schema marts, built by dbt): dimensions, facts and report tables."
+dsn = "${DBHUB_DSN}"
 
 [[tools]]
 name = "list_branches"
 description = "List the branches with their id, code and name. Use it to turn a branch name or code into the branch_id the other reports take, or to name the branch_id in their results."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 100
 statement = """
@@ -30,7 +31,7 @@ LIMIT 100
 [[tools]]
 name = "get_reporting_coverage"
 description = "Check how far the reporting data goes before reading an empty period or making a current report. Returns the first and last date and the row count of each dataset: sales, product sales, operations, cash, the inventory and procurement snapshots, and weather. A last date is not an ETL completion time. A missing day is not a zero-sales day. No arguments."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 10
 statement = """
@@ -53,7 +54,7 @@ SELECT 'weather', MIN(business_date), MAX(business_date), COUNT(*) FROM rpt_dail
 [[tools]]
 name = "get_sales_summary"
 description = "Management sales KPIs for a period, optionally one branch: orders, lines, gross, discounts, net, tax, receipt revenue, refunds, revenue after refunds and the weighted average order value. Sold receipts only (completed, partially refunded or refunded). Receipt revenue includes tax; revenue after refunds is NOT profit. Refunds belong to the ORIGINAL sale date, not the date the refund was made. A period with no sales returns no row, which is not confirmed zero activity."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 1
 statement = """
@@ -88,7 +89,7 @@ default = 0
 [[tools]]
 name = "get_sales_comparison"
 description = "Compare the sales KPIs of two explicit periods, for example week over week or month over month. Returns a current and a previous row with orders, receipt revenue, refunds, revenue after refunds and the weighted average order value. Use equal-length, completed periods for a fair comparison. Refunds belong to the original sale date. A period with no sales has no row: do not treat it as zero or compute growth from a missing or zero baseline. Compute the change from the returned totals."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 2
 statement = """
@@ -135,7 +136,7 @@ default = 0
 [[tools]]
 name = "get_sales_trend"
 description = "Daily sales trend for a period and optional branch: orders, receipt revenue, discounts, refunds, revenue after refunds and the weighted average order value per observed day. Sold receipts only. Dates without sales are missing from the result: do not fill them with zero without checking coverage. Refunds belong to the original sale date. At most 1000 days, so split longer periods."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 1000
 statement = """
@@ -167,7 +168,7 @@ default = 0
 [[tools]]
 name = "get_branch_performance"
 description = "Rank the branches by revenue after refunds for a period: orders, receipt revenue, discounts, refunds, revenue after refunds and the weighted average order value. Sold receipts only. Revenue is NOT profit. The name is the one recorded with the sales, so a renamed branch can appear twice with the same branch_id. Up to 200 rows, highest revenue after refunds first."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 200
 statement = """
@@ -193,7 +194,7 @@ description = "Inclusive business date YYYY-MM-DD; >= start_date."
 [[tools]]
 name = "get_channel_performance"
 description = "Sales channel mix (for example dine-in, takeaway, delivery) for a period and optional branch: orders, receipt revenue, refunds, revenue after refunds and the weighted average order value per channel. Sold receipts only. Compute channel shares from the returned totals. Says nothing about channel profitability or commissions."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 100
 statement = """
@@ -225,7 +226,7 @@ default = 0
 [[tools]]
 name = "get_product_performance"
 description = "Product ranking by line sales after refunds for a period and optional branch: SKU, name, type, category, unit, sold, returned and net quantities, line discounts and refunds. Line sales exclude receipt-level adjustments and tax, so they are NOT receipt revenue or profit. Keep different units apart. Products without sales do not appear, so this cannot show that a product sold nothing. Up to 100 ranked rows: a top-N list is not a category or company total."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 100
 statement = """
@@ -258,7 +259,7 @@ default = 0
 [[tools]]
 name = "get_customer_purchase_segments"
 description = "Customer repeat-purchase and anonymous-order mix WITHIN a period, optionally one branch. Segments: identified_one_order, identified_repeat_in_period, anonymous. Returns the customer count, orders, receipt revenue and revenue after refunds per segment. Repeat means two or more sold receipts inside this window: it is NOT lifetime retention and not new-versus-returning. Anonymous orders have no customer, so the number of people behind them is unknown. No personal data."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 10
 statement = """
@@ -298,7 +299,7 @@ default = 0
 [[tools]]
 name = "get_sales_with_weather"
 description = "Daily sales next to the weather of the branch's location: orders, receipt revenue, revenue after refunds and the weighted average order value with the temperature range and average, total rain, rainy hours and the dominant weather category of that day. For questions on how weather relates to sales. The data shows both side by side and does not prove that weather caused a change. Dates without sales or without weather are missing. At most 1000 branch-days, so split longer periods."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 1000
 statement = """
@@ -329,7 +330,7 @@ default = 0
 [[tools]]
 name = "get_inventory_position"
 description = "Current inventory snapshot by branch, stock item and unit: book, available and expired quantity, the number of lots with a negative balance, the number of lots whose cost is unknown and the book value of the rest. It does NOT rebuild past inventory or guarantee live stock. Keep stock items and units apart. For lot-level expiry use get_inventory_expiry. Does not compute reorder points or days of cover. Up to 200 rows, by branch and item: report a truncation when the cap is reached."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 200
 statement = """
@@ -359,7 +360,7 @@ default = ""
 [[tools]]
 name = "get_inventory_expiry"
 description = "Expiry alerts for lots with a positive balance in the current inventory snapshot: lots already expired before reference_date and lots expiring from reference_date through days_ahead days later, inclusive. The expiry day itself is not expired. The reference date classifies the snapshot that exists, it does NOT rebuild the stock of that day. Returns branch, item, lot, unit, quantity and expiry, earliest first, at most 200 lots. No valuation, as costs may be unknown."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 200
 statement = """
@@ -391,7 +392,7 @@ default = 0
 [[tools]]
 name = "get_production_waste_summary"
 description = "Production and waste by branch and unit for a period: completed and cancelled batches, planned and produced output of the completed batches, output attainment %, recorded waste (records, quantity, known value, records of unknown cost). Keep units apart. Waste covers any stock item and is not necessarily waste of these batches, so do NOT divide wasted quantity by produced output to claim a waste rate. Shows no margin or reason for waste. Up to 200 branch/unit rows."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 200
 statement = """
@@ -427,7 +428,7 @@ default = 0
 [[tools]]
 name = "get_procurement_backlog"
 description = "Purchase-order LINES that are still open in the current procurement snapshot, with the supplier, branch, item, ordered and received quantity in the ordered unit, open quantity, expected date and days overdue. Optionally only the overdue lines. A line whose receipts came in another unit has units_comparable false: its open quantity is provisional, not a proven shortage. Does not rebuild past order status or show payables or supplier quality. Up to 200 lines: do not report the line count as a count of orders."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 200
 statement = """
@@ -455,7 +456,7 @@ default = true
 [[tools]]
 name = "get_cash_variances"
 description = "Cash-drawer differences of CLOSED shifts that were counted, in a period and optionally one branch: expected and counted closing cash and the signed variance (positive is a surplus, negative a shortage). Only shifts whose absolute variance is above the tolerance, largest first. Open or uncounted shifts are left out, and card or transfer payments are not cash. Cash movement is not revenue. At most 200 shifts: an exception list, not a reconciliation total."
-source = "cube_sql"
+source = "warehouse"
 readonly = true
 max_rows = 200
 statement = """
@@ -466,7 +467,7 @@ SELECT shift_id, shift_code, branch_id, branch_name, business_date, employee_nam
 FROM rpt_cash_reconciliation
 WHERE status = 'CLOSED' AND has_counted_cash = true
   AND business_date >= CAST($1 AS DATE) AND business_date < CAST($2 AS DATE) + INTERVAL '1 day'
-  AND ($3 = 0 OR branch_id = $3) AND ABS(cash_variance_amount) > GREATEST($4, 0)
+  AND ($3 = 0 OR branch_id = $3) AND ABS(cash_variance_amount) > GREATEST(CAST($4 AS NUMERIC), 0)
 ORDER BY absolute_cash_variance DESC, shift_id
 LIMIT 200
 """

@@ -1,10 +1,16 @@
-"""Run the real report SQL of dbhub.toml against small fixtures in DuckDB: no Docker, no AWS, no Cube."""
+"""Run the real report SQL of dbhub.toml against small fixtures in PostgreSQL, the engine DBHub reads.
+
+Needs TEST_DATABASE_URL, the URL of a PostgreSQL server where the tests may create and drop a schema (CI starts one).
+Without it the report tests are skipped, except in CI where a missing URL is an error.
+"""
+import os
 import re
 import tomllib
 import unittest
+import uuid
 from pathlib import Path
 
-import duckdb
+import psycopg
 
 CONFIG = tomllib.loads((Path(__file__).parents[1] / "dbhub.toml").read_text())
 TOOLS = {t["name"]: t for t in CONFIG["tools"]}
@@ -28,9 +34,38 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(int(limits[-1]), tool["max_rows"], name)
 
 
+class Database:
+    """A connection whose schema is private to one test; a wrapper because psycopg connections have no executemany."""
+
+    def __init__(self, url):
+        self.schema = f"t_{uuid.uuid4().hex[:12]}"
+        self.connection = psycopg.connect(url, autocommit=True)
+        self.connection.execute(f"CREATE SCHEMA {self.schema}")
+        self.connection.execute(f"SET search_path TO {self.schema}")
+
+    def execute(self, sql, params=None):
+        return self.connection.execute(sql, params)
+
+    def executemany(self, sql, rows):
+        with self.connection.cursor() as cursor:
+            cursor.executemany(sql, rows)
+
+    def close(self):
+        self.connection.execute(f"DROP SCHEMA {self.schema} CASCADE")
+        self.connection.close()
+
+
 class ReportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.url = os.environ.get("TEST_DATABASE_URL")
+        if not cls.url:
+            if os.environ.get("CI"):
+                raise RuntimeError("TEST_DATABASE_URL is not set")
+            raise unittest.SkipTest("set TEST_DATABASE_URL to a PostgreSQL server to run the report tests")
+
     def setUp(self):
-        self.db = duckdb.connect(":memory:")
+        self.db = Database(self.url)
         sales_days = [
             # business_date, branch_id, name, orders, lines, gross, discount, net, tax, revenue, refund, net_after_refund
             ("2026-10-01", 1, "Main", 1, 1, 100, 0, 100, 0, 100, 0, 100),
@@ -48,7 +83,7 @@ class ReportTests(unittest.TestCase):
                net_revenue_amount_by_sale_date DECIMAL(18,2))"""
         )
         self.db.executemany(
-            "INSERT INTO rpt_daily_sales VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO rpt_daily_sales VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             [(d, b, n, o, o, li, g, di, ne, t, r, rf, nr) for d, b, n, o, li, g, di, ne, t, r, rf, nr in sales_days],
         )
         # Receipts behind the days above (MAIN: 4 receipts, one anonymous, one customer twice), plus excluded ones.
@@ -67,16 +102,19 @@ class ReportTests(unittest.TestCase):
             ("2026-09-30", 1, 9, "IN_STORE", True, 9999, 0, 9999),
             ("2026-10-03", 1, 9, "IN_STORE", True, 9999, 0, 9999),
         ]
-        self.db.executemany("INSERT INTO fct_sales VALUES (?,?,?,?,?,?,?,?)", receipts)
+        self.db.executemany("INSERT INTO fct_sales VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", receipts)
 
     def tearDown(self):
         self.db.close()
 
     def report(self, name, **kwargs):
+        """Run a report the way DBHub does: the parameters travel as text and PostgreSQL infers their types."""
         tool = TOOLS[name]
-        values = [kwargs.get(p["name"], p.get("default")) for p in tool.get("parameters", [])]
-        result = self.db.execute(tool["statement"], values)
-        columns = [c[0] for c in result.description]
+        values = {f"p{i}": str(kwargs.get(p["name"], p.get("default")))
+                  for i, p in enumerate(tool.get("parameters", []), 1)}
+        statement = re.sub(r"\$(\d+)", lambda m: f"%(p{m.group(1)})s", tool["statement"].replace("%", "%%"))
+        result = self.db.execute(statement, values)
+        columns = [c.name for c in result.description]
         return [dict(zip(columns, row)) for row in result.fetchall()]
 
     def sales(self, name="get_sales_summary", **kwargs):
@@ -93,7 +131,7 @@ class ReportTests(unittest.TestCase):
     def test_unknown_branch_and_empty_period_return_no_row_not_zeros(self):
         self.assertEqual(self.sales(branch_id=99), [])
         self.assertEqual(self.report("get_sales_summary", start_date="2025-01-01", end_date="2025-01-31"), [])
-        with self.assertRaises(duckdb.ConversionException):
+        with self.assertRaises(psycopg.errors.InvalidDatetimeFormat):
             self.report("get_sales_summary", start_date="invalid-date", end_date="2026-10-02")
 
     def test_comparison_keeps_a_missing_baseline_missing(self):
