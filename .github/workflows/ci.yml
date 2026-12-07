@@ -1,4 +1,4 @@
-name: image
+name: ci
 
 on:
   pull_request:
