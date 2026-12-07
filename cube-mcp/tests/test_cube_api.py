@@ -34,9 +34,8 @@ class TokenTests(unittest.TestCase):
         self.assertGreater(claims["exp"], int(time.time()))
 
     def test_missing_secret_fails_loudly(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(RuntimeError):
-                cube_api._headers()
+        with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(RuntimeError):
+            cube_api._headers()
 
 
 class QueryShapeTests(unittest.TestCase):

@@ -30,6 +30,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: lint Python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ruff"
+          "$RUNNER_TEMP/ruff/bin/pip" install --quiet ruff==0.17.6
+          "$RUNNER_TEMP/ruff/bin/ruff" check .
+
       - name: test
         run: docker build --target test -t cube-mcp:test cube-mcp
 
