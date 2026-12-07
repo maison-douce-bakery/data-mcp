@@ -1,0 +1,2 @@
+# Local modules of the Cube MCP server, so imports are grouped correctly.
+src = ["cube-mcp"]

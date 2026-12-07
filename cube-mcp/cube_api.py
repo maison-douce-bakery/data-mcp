@@ -8,7 +8,6 @@ import httpx
 import jwt
 from pydantic import BaseModel, ConfigDict, Field
 
-
 CUBE_API_URL = os.getenv(
     "CUBE_API_URL", "http://localhost:4000/cubejs-api/v1"
 ).rstrip("/")
