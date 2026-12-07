@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY server.py cube_api.py ./
 
-# Runs the unit tests: docker build --target test .
+# Runs the unit tests: docker build --target test cube-mcp
 FROM base AS test
 COPY tests ./tests
 RUN python -m unittest discover -s tests -v
