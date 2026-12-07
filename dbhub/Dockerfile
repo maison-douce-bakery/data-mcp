@@ -1,4 +1,4 @@
-FROM bytebase/dbhub:1.4.0@sha256:0b59507c5cef0a30eec6408e1a1713a4b7cc24c7f950bdea705a07451070e1cc
+FROM bytebase/dbhub:1.7.1@sha256:2f2485951f16bea2cf090f7c80f9fd266af3531ad5011ef99d390e23dcfd9aae
 
 COPY dbhub.toml /etc/dbhub/dbhub.toml
 
