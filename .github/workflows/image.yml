@@ -31,10 +31,10 @@ jobs:
           persist-credentials: false
 
       - name: test
-        run: docker build --target test -t cube-mcp:test .
+        run: docker build --target test -t cube-mcp:test cube-mcp
 
       - name: build image
-        run: docker build -t cube-mcp:ci .
+        run: docker build -t cube-mcp:ci cube-mcp
 
       # The report SQL runs on a PostgreSQL server, the engine DBHub reads.
       - name: test the DBHub reports
@@ -55,6 +55,8 @@ jobs:
     uses: maison-douce-bakery/platform-ci-workflows/.github/workflows/docker-build-push.yml@7beee702a116f27e5db8855c6082cf35cb2fb949 # docker-build-push/v1.1.0
     with:
       ecr_repository: mdb/cube-mcp
+      context: cube-mcp
+      dockerfile: cube-mcp/Dockerfile
       role_arn: ${{ vars.AWS_CI_PUSH_ROLE_ARN }}
       aws_region: ${{ vars.AWS_REGION }}
     secrets:
