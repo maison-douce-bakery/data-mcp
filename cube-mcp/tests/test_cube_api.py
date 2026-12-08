@@ -48,6 +48,15 @@ class QueryShapeTests(unittest.TestCase):
             cube_api.SemanticQuery(measures=["fct_sales.count"], sql="select 1")
 
 
+class RefreshTimeTests(unittest.TestCase):
+    def test_utc_refresh_time_is_given_in_the_query_time_zone(self):
+        for value in ("2026-12-07T15:45:12.345Z", "2026-12-07T15:45:12.345"):
+            self.assertEqual(cube_api._in_zone(value, "Asia/Ho_Chi_Minh"), "2026-12-07T22:45:12+07:00")
+
+    def test_a_missing_refresh_time_stays_missing(self):
+        self.assertIsNone(cube_api._in_zone(None, "Asia/Ho_Chi_Minh"))
+
+
 class LoadTests(unittest.IsolatedAsyncioTestCase):
     def client_factory(self, load_status=200):
         def handler(request: httpx.Request) -> httpx.Response:
