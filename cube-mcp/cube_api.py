@@ -2,7 +2,9 @@
 
 import os
 import time
+from datetime import UTC, datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import httpx
 import jwt
@@ -107,6 +109,16 @@ async def read_cube_model(cube_names: list[str] | None) -> dict[str, Any]:
     }
 
 
+def _in_zone(timestamp: str | None, zone: str) -> str | None:
+    """Cube reports the refresh time in UTC; give it in the query's time zone, with the offset."""
+    if not timestamp:
+        return timestamp
+    moment = datetime.fromisoformat(timestamp)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(ZoneInfo(zone)).isoformat(timespec="seconds")
+
+
 async def load_cube_query(query: SemanticQuery) -> dict[str, Any]:
     payload = query.model_dump(exclude_unset=True, exclude_none=True)
     payload.setdefault("limit", query.limit)
@@ -157,5 +169,5 @@ async def load_cube_query(query: SemanticQuery) -> dict[str, Any]:
         "row_count": len(rows),
         "annotation": result.get("annotation", {}),
         "timezone": payload["timezone"],
-        "last_refresh_time": result.get("lastRefreshTime"),
+        "last_refresh_time": _in_zone(result.get("lastRefreshTime"), payload["timezone"]),
     }
